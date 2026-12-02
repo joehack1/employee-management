@@ -9,9 +9,17 @@
             <h1 class="text-2xl font-bold text-slate-900 tracking-tight">Leave Policies & Workflows</h1>
             <p class="text-xs text-slate-500">Configure advance notice rules, team conflict limits, carry-forward policies, and approval chains</p>
         </div>
-        <button @click="openPolicyModal = true" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs">
-            + New Leave Policy
-        </button>
+        <div class="flex flex-wrap items-center gap-2">
+            <form action="{{ route('admin.leave-accrual.run') }}" method="POST" onsubmit="return confirm('Run annual leave accrual for {{ now()->format('F Y') }}? Employees already credited this month will be skipped.');">
+                @csrf
+                <button type="submit" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs">
+                    Accrue Leave for {{ now()->format('F') }}
+                </button>
+            </form>
+            <button @click="openPolicyModal = true" class="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-xs">
+                + New Leave Policy
+            </button>
+        </div>
     </div>
 
     <!-- Policies Cards -->

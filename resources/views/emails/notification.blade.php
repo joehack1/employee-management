@@ -3,13 +3,13 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{{ config('app.name', 'LeaveFlow') }}</title>
+    <title>HR</title>
 </head>
 <body style="margin: 0; padding: 24px 12px; background-color: #f3f4f6; color: #1f2937; font-family: Arial, Helvetica, sans-serif;">
     <table role="presentation" cellpadding="0" cellspacing="0" width="100%" style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px;">
         <tr>
             <td style="padding: 28px 32px; background-color: #0f766e; color: #ffffff; border-radius: 8px 8px 0 0; font-size: 20px; font-weight: bold;">
-                {{ config('app.name', 'LeaveFlow') }}
+                HR
             </td>
         </tr>
         <tr>

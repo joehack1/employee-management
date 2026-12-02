@@ -134,6 +134,17 @@ Route::middleware('auth')->group(function () {
             Artisan::call('leave:reminders');
             return back()->with('success', 'Leave reminder scan executed successfully!');
         })->name('admin.reminders.run');
+
+        Route::post('/admin/accrue-monthly-leave', function () {
+            Artisan::call('leave:accrue-monthly');
+            $output = trim(Artisan::output());
+
+            if (str_contains($output, 'No balances were changed')) {
+                return back()->with('error', $output);
+            }
+
+            return back()->with('success', $output ?: 'Monthly annual leave accrual completed.');
+        })->name('admin.leave-accrual.run');
     });
 
     Route::middleware('can:manage-analytics')->group(function () {
