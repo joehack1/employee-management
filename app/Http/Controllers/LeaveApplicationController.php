@@ -280,7 +280,8 @@ class LeaveApplicationController extends Controller
             ? Employee::coverageCandidatesFor($application, $user->id)
             : collect();
 
-        return view('leave.show', compact('application', 'isOwner', 'isCover', 'isTeamLead', 'isHr', 'isManager', 'isAssignedManager', 'coverCandidates'));
+        $canManageLeave = $isHr;
+        return view('leave.show', compact('application', 'isOwner', 'isCover', 'isTeamLead', 'isHr', 'isManager', 'isAssignedManager', 'canManageLeave', 'coverCandidates'));
     }
 
     public function requestCancellation(Request $request, $id)
@@ -293,13 +294,56 @@ class LeaveApplicationController extends Controller
         $user = Auth::user();
         $employee = $user->employee;
 
-        if (!$employee || $application->employee_id !== $employee->id) {
+        $isOwner = $employee && $application->employee_id === $employee->id;
+        $isHr = $user->isHr();
+        if (!$isOwner && !$isHr) {
             abort(403, 'Unauthorized');
         }
 
         try {
-            $this->workflowService->requestCancellation($application, $request->cancellation_reason, $user->id);
-            return back()->with('success', 'Leave request cancelled and days refunded to your balance.');
+            if ($isHr) {
+                $this->workflowService->cancelByHr($application, $request->cancellation_reason, $user->id);
+            } else {
+                $this->workflowService->requestCancellation($application, $request->cancellation_reason, $user->id);
+            }
+            return back()->with('success', $application->status === 'withdrawn'
+                ? 'Leave request withdrawn and reserved days released.'
+                : 'Leave request cancelled and the leave balance adjusted.');
+        } catch (Exception $e) {
+            return back()->with('error', $e->getMessage());
+        }
+    }
+
+    public function updateManaged(Request $request, $id)
+    {
+        abort_unless(Auth::user()->isHr(), 403, 'Unauthorized');
+        $validated = $request->validate([
+            'start_date' => ['required', 'date'],
+            'end_date' => ['required', 'date', 'after_or_equal:start_date'],
+            'is_half_day' => ['nullable', 'boolean'],
+            'half_day_type' => ['nullable', 'in:morning,afternoon'],
+            'is_emergency' => ['nullable', 'boolean'],
+            'reason' => ['nullable', 'string', 'max:2000'],
+        ]);
+
+        $application = LeaveApplication::with(['employee', 'leaveType'])->findOrFail($id);
+        try {
+            $this->workflowService->updateByHr($application, $validated, Auth::id());
+            return redirect()->route('leave.show', $id)->with('success', 'Leave application updated and its balance recalculated.');
+        } catch (Exception $e) {
+            return back()->withInput()->withErrors(['general' => $e->getMessage()]);
+        }
+    }
+
+    public function destroyManaged(Request $request, $id)
+    {
+        abort_unless(Auth::user()->isHr(), 403, 'Unauthorized');
+        $validated = $request->validate(['deletion_reason' => ['required', 'string', 'min:5', 'max:500']]);
+        $application = LeaveApplication::with(['employee', 'leaveType', 'attachments'])->findOrFail($id);
+        try {
+            $number = $application->application_number;
+            $this->workflowService->deleteByHr($application, Auth::id(), $validated['deletion_reason']);
+            return redirect()->route('leave.index')->with('success', "Leave application {$number} deleted and its balance adjusted.");
         } catch (Exception $e) {
             return back()->with('error', $e->getMessage());
         }

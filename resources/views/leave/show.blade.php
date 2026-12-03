@@ -3,7 +3,7 @@
 @section('title', 'Leave Application ' . $application->application_number . ' - LeaveFlow')
 
 @section('content')
-<div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8" x-data="{ openCancelModal: false, openHrApprove: false, openHrReject: false, openLeadApprove: false, openLeadReject: false, openManagerApprove: false, openManagerReject: false }">
+<div class="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8" x-data="{ openCancelModal: false, openEditModal: false, openDeleteModal: false, openHrApprove: false, openHrReject: false, openLeadApprove: false, openLeadReject: false, openManagerApprove: false, openManagerReject: false }">
     <!-- Breadcrumb & Status Header -->
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -56,10 +56,14 @@
                 </button>
             @endif
 
-            <!-- Employee Cancellation Request (Req 25) -->
-            @if($isOwner && $application->status === 'approved')
+            @if($canManageLeave && in_array($application->status, ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved'], true))
+                <button @click="openEditModal = true" class="px-4 py-2 rounded-xl border border-blue-300 text-blue-700 hover:bg-blue-50 text-xs font-semibold transition">Edit Leave</button>
+                <button @click="openDeleteModal = true" class="px-4 py-2 rounded-xl border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-semibold transition">Delete Leave</button>
+            @endif
+
+            @if(($isOwner || $canManageLeave) && in_array($application->status, ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved', 'cancellation_requested'], true))
                 <button @click="openCancelModal = true" class="px-4 py-2 rounded-xl border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-semibold transition">
-                    Cancel Leave
+                    {{ $application->status === 'approved' || $application->status === 'cancellation_requested' ? 'Cancel Leave' : 'Withdraw Request' }}
                 </button>
             @endif
         </div>
@@ -434,12 +438,12 @@
         </div>
     </div>
 
-    <!-- Employee Cancellation Request Modal (Req 25) -->
+    @if(($isOwner || $canManageLeave) && in_array($application->status, ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved', 'cancellation_requested'], true))
     <div x-show="openCancelModal" x-cloak class="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-900/50 p-4">
         <div @click.outside="openCancelModal = false" class="bg-white rounded-2xl max-w-md w-full p-6 text-left shadow-2xl">
-            <h3 class="text-base font-bold text-slate-900">Cancel Approved Leave</h3>
+            <h3 class="text-base font-bold text-slate-900">{{ $application->status === 'approved' || $application->status === 'cancellation_requested' ? 'Cancel Approved Leave' : 'Withdraw Leave Request' }}</h3>
             <p class="text-xs text-slate-500 mt-1">
-                Provide a reason for cancelling your approved leave. The leave will be cancelled immediately and the days returned to your balance.
+                Provide a reason. The request will be closed and its reserved or used leave days will be returned to the balance.
             </p>
             <form action="{{ route('leave.cancel', $application->id) }}" method="POST" class="mt-4 space-y-3">
                 @csrf
@@ -449,10 +453,43 @@
                 </div>
                 <div class="flex justify-end gap-2 pt-2">
                     <button type="button" @click="openCancelModal = false" class="px-4 py-2 rounded-xl text-xs text-slate-600">Dismiss</button>
-                    <button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white">Cancel Leave</button>
+                    <button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-700 text-white">{{ $application->status === 'approved' || $application->status === 'cancellation_requested' ? 'Cancel Leave' : 'Withdraw Request' }}</button>
                 </div>
             </form>
         </div>
     </div>
+    @endif
+
+    @if($canManageLeave && in_array($application->status, ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved'], true))
+    <div x-show="openEditModal" x-cloak class="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-900/50 p-4">
+        <div @click.outside="openEditModal = false" class="bg-white rounded-2xl max-w-lg w-full p-6 text-left shadow-2xl">
+            <h3 class="text-base font-bold text-slate-900">Edit Leave Application</h3>
+            <form action="{{ route('leave.update-managed', $application->id) }}" method="POST" class="mt-4 space-y-3">
+                @csrf
+                @method('PUT')
+                <div class="grid grid-cols-2 gap-3">
+                    <label class="text-xs font-semibold text-slate-700">Start date<input type="date" name="start_date" required value="{{ old('start_date', $application->start_date->toDateString()) }}" class="mt-1 block w-full rounded-xl border-slate-300 text-sm"></label>
+                    <label class="text-xs font-semibold text-slate-700">End date<input type="date" name="end_date" required value="{{ old('end_date', $application->end_date->toDateString()) }}" class="mt-1 block w-full rounded-xl border-slate-300 text-sm"></label>
+                </div>
+                <label class="block text-xs font-semibold text-slate-700">Reason<textarea name="reason" rows="3" maxlength="2000" class="mt-1 block w-full rounded-xl border-slate-300 text-sm">{{ old('reason', $application->reason) }}</textarea></label>
+                <label class="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" name="is_half_day" value="1" @checked(old('is_half_day', $application->is_half_day))> Half day</label>
+                <label class="block text-xs font-semibold text-slate-700">Half day session<select name="half_day_type" class="mt-1 block w-full rounded-xl border-slate-300 text-sm"><option value="morning" @selected(old('half_day_type', $application->half_day_type) === 'morning')>Morning</option><option value="afternoon" @selected(old('half_day_type', $application->half_day_type) === 'afternoon')>Afternoon</option></select></label>
+                <label class="flex items-center gap-2 text-xs font-semibold text-slate-700"><input type="checkbox" name="is_emergency" value="1" @checked(old('is_emergency', $application->is_emergency))> Emergency leave</label>
+                <div class="flex justify-end gap-2 pt-2"><button type="button" @click="openEditModal = false" class="px-4 py-2 rounded-xl text-xs text-slate-600">Dismiss</button><button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-blue-600 text-white">Save Changes</button></div>
+            </form>
+        </div>
+    </div>
+
+    <div x-show="openDeleteModal" x-cloak class="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-900/50 p-4">
+        <div @click.outside="openDeleteModal = false" class="bg-white rounded-2xl max-w-md w-full p-6 text-left shadow-2xl">
+            <h3 class="text-base font-bold text-rose-700">Delete Leave Application</h3>
+            <p class="mt-1 text-xs text-slate-500">This removes the request. Its reserved or used days will be released or refunded, and the action will be recorded in the audit log.</p>
+            <form action="{{ route('leave.destroy-managed', $application->id) }}" method="POST" class="mt-4 space-y-3">@csrf @method('DELETE')
+                <label class="block text-xs font-semibold text-slate-700">Reason for deletion<textarea name="deletion_reason" required minlength="5" maxlength="500" rows="3" class="mt-1 block w-full rounded-xl border-slate-300 text-sm"></textarea></label>
+                <div class="flex justify-end gap-2"><button type="button" @click="openDeleteModal = false" class="px-4 py-2 rounded-xl text-xs text-slate-600">Keep Request</button><button type="submit" class="px-4 py-2 rounded-xl text-xs font-semibold bg-rose-600 text-white">Delete Request</button></div>
+            </form>
+        </div>
+    </div>
+    @endif
 </div>
 @endsection

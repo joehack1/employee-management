@@ -22,7 +22,8 @@ class AccrueMonthlyLeaveCommand extends Command
         $date = $this->option('date')
             ? Carbon::parse($this->option('date'))->startOfDay()
             : Carbon::today();
-        $period = $date->format('Y-m');
+        $periodDate = $date->copy()->startOfMonth();
+        $period = $periodDate->format('Y-m');
         $leaveType = LeaveType::where('code', 'annual')->first();
 
         if (!$leaveType) {
@@ -33,23 +34,26 @@ class AccrueMonthlyLeaveCommand extends Command
         $credited = 0;
         Employee::query()
             ->where('employment_status', 'active')
-            ->whereDate('date_employed', '<=', $date->toDateString())
+            ->whereDate('date_employed', '<=', $periodDate->toDateString())
             ->orderBy('id')
-            ->chunkById(100, function ($employees) use ($date, $period, $leaveType, &$credited) {
+            ->chunkById(100, function ($employees) use ($periodDate, $period, $leaveType, &$credited) {
                 foreach ($employees as $employee) {
-                    if ($date->month === 1) {
+                    if ($periodDate->month === 1) {
                         app(LeaveLedgerService::class)->applyCarryForward(
                             $employee,
                             $leaveType,
-                            $date->year - 1,
-                            $date->year
+                            $periodDate->year - 1,
+                            $periodDate->year
                         );
                     }
 
                     $reason = "Monthly annual leave earned {$period}";
-                    $monthlyAccrual = $employee->annualLeaveAccrualAllowance($date) / 12;
+                    $monthlyAccrual = $employee->annualLeaveAccrualAllowance($periodDate) / 12;
 
-                    DB::transaction(function () use ($employee, $date, $leaveType, $reason, $monthlyAccrual, &$credited) {
+                    DB::transaction(function () use ($employee, $periodDate, $leaveType, $reason, $monthlyAccrual, &$credited) {
+                        // Serialize the idempotency check and credit per employee, including
+                        // when the scheduled command and HR's manual run overlap.
+                        Employee::whereKey($employee->id)->lockForUpdate()->firstOrFail();
                         $alreadyCredited = LeaveTransaction::where('employee_id', $employee->id)
                             ->where('leave_type_id', $leaveType->id)
                             ->where('type', 'accrual')
@@ -61,7 +65,7 @@ class AccrueMonthlyLeaveCommand extends Command
                         }
 
                         $balance = LeaveBalance::firstOrCreate(
-                            ['employee_id' => $employee->id, 'leave_type_id' => $leaveType->id, 'year' => $date->year],
+                            ['employee_id' => $employee->id, 'leave_type_id' => $leaveType->id, 'year' => $periodDate->year],
                             ['entitled_days' => 0, 'carried_forward_days' => 0, 'manual_adjustment_days' => 0, 'used_days' => 0, 'pending_days' => 0]
                         );
 

@@ -165,10 +165,9 @@
             </div>
 
             <!-- Supporting Document Field -->
-            <div x-show="!isAnnualLeave || isEmergency" x-cloak
-                 x-effect="if (isAnnualLeave && !isEmergency) { $refs.attachment.value = ''; }">
+            <div>
                 <label for="attachment" class="block text-xs font-bold text-slate-700 uppercase tracking-wider">
-                    Supporting Attachment <span x-show="attachmentRequired" class="text-rose-600 font-semibold">(Required)</span>
+                    Supporting Attachment <span x-show="attachmentRequired" class="text-rose-600 font-semibold">(Required)</span><span x-show="isAnnualLeave && !isEmergency && !attachmentRequired" class="text-slate-400 font-normal normal-case">(Optional for annual leave)</span>
                 </label>
                 <div class="mt-1.5 flex items-center gap-3">
                     <input x-ref="attachment" type="file" id="attachment" name="attachment" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx" :required="attachmentRequired" class="block w-full text-xs text-slate-500 file:mr-4 file:py-2.5 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 border border-slate-300 rounded-xl p-1">

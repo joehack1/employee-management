@@ -68,6 +68,8 @@ Route::middleware('auth')->group(function () {
     Route::get('/leave/history', [LeaveApplicationController::class, 'history'])->name('leave.history');
     Route::get('/leave/{id}', [LeaveApplicationController::class, 'show'])->name('leave.show');
     Route::post('/leave/{id}/cancel', [LeaveApplicationController::class, 'requestCancellation'])->name('leave.cancel');
+    Route::put('/leave/{id}', [LeaveApplicationController::class, 'updateManaged'])->name('leave.update-managed');
+    Route::delete('/leave/{id}', [LeaveApplicationController::class, 'destroyManaged'])->name('leave.destroy-managed');
     Route::post('/leave/{id}/comment', [LeaveApprovalController::class, 'addComment'])->name('leave.comment');
 
     // Leave Approvals (Team Lead & HR)

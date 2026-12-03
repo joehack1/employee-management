@@ -8,6 +8,7 @@ use App\Models\LeaveApplication;
 use App\Models\LeaveApplicationDay;
 use App\Models\LeaveApproval;
 use App\Models\LeaveAttachment;
+use App\Models\LeaveBalance;
 use App\Models\LeaveComment;
 use App\Models\LeaveType;
 use App\Models\User;
@@ -500,40 +501,222 @@ class LeaveWorkflowService
      */
     public function requestCancellation(LeaveApplication $application, string $reason, int $employeeUserId): void
     {
-        if ($application->status !== 'approved') {
-            throw new Exception("Only approved leave requests can be cancelled.");
+        $this->cancelApplication($application, $reason, $employeeUserId, true);
+    }
+
+    /** Cancel a request as HR/admin, releasing reserved or used days as needed. */
+    public function cancelByHr(LeaveApplication $application, string $reason, int $actorUserId): void
+    {
+        $this->cancelApplication($application, $reason, $actorUserId, false);
+    }
+
+    private function cancelApplication(LeaveApplication $application, string $reason, int $actorUserId, bool $employeeInitiated): void
+    {
+        $activeStatuses = ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved', 'cancellation_requested'];
+        if (!in_array($application->status, $activeStatuses, true)) {
+            throw new Exception('This leave request can no longer be cancelled.');
         }
 
-        DB::transaction(function () use ($application, $reason, $employeeUserId) {
-            $application->status = 'cancelled';
+        DB::transaction(function () use ($application, $reason, $actorUserId, $employeeInitiated) {
+            $wasApproved = $application->status === 'approved' || $application->status === 'cancellation_requested';
+            $application->status = $employeeInitiated && !$wasApproved ? 'withdrawn' : 'cancelled';
             $application->cancelled_at = Carbon::now();
-            $application->cancelled_by = $employeeUserId;
+            $application->cancelled_by = $actorUserId;
             $application->cancellation_reason = $reason;
             $application->save();
 
             LeaveComment::create([
                 'leave_application_id' => $application->id,
-                'user_id' => $employeeUserId,
-                'comment' => "Cancelled leave: {$reason}",
+                'user_id' => $actorUserId,
+                'comment' => ($application->status === 'withdrawn' ? 'Withdrawn leave: ' : 'Cancelled leave: ') . $reason,
             ]);
 
-            $this->ledgerService->refundCancelledDays($application, $employeeUserId, $reason);
+            if ($wasApproved) {
+                $this->ledgerService->refundCancelledDays($application, $actorUserId, $reason);
+            } else {
+                $this->ledgerService->releasePendingDays($application);
+            }
 
             AuditLog::log(
-                action: 'leave_cancelled',
+                action: $application->status === 'withdrawn' ? 'leave_withdrawn' : 'leave_cancelled',
                 entityType: 'LeaveApplication',
                 entityId: $application->id,
-                description: "Employee cancelled {$application->application_number}. Days refunded: {$application->total_days}. Reason: {$reason}"
+                description: sprintf('%s %s. %s: %.2f days. Reason: %s',
+                    $application->status === 'withdrawn' ? 'Request withdrawn' : 'Request cancelled',
+                    $application->application_number,
+                    $wasApproved ? 'Days refunded' : 'Pending days released',
+                    (float) $application->total_days,
+                    $reason
+                ),
+                oldValues: ['status' => $wasApproved ? 'approved' : 'pending'],
+                newValues: ['status' => $application->status, 'cancellation_reason' => $reason]
             );
 
             if ($application->employee->user) {
                 $application->employee->user->notify(new LeaveStatusNotification(
                     application: $application,
-                    title: 'Leave Cancellation Processed',
-                    message: "Your leave request {$application->application_number} has been cancelled. {$application->total_days} days have been returned to your balance.",
+                    title: $application->status === 'withdrawn' ? 'Leave Request Withdrawn' : 'Leave Cancellation Processed',
+                    message: $application->status === 'withdrawn'
+                        ? "Your leave request {$application->application_number} has been withdrawn and its reserved days released."
+                        : "Your leave request {$application->application_number} has been cancelled and its balance has been adjusted.",
                     type: 'success'
                 ));
             }
+        });
+    }
+
+    /** Update the dates and supporting details for an HR/admin-managed request. */
+    public function updateByHr(LeaveApplication $application, array $data, int $actorUserId): void
+    {
+        if (!in_array($application->status, ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved'], true)) {
+            throw new Exception('Only pending or approved leave requests can be edited.');
+        }
+
+        DB::transaction(function () use ($application, $data, $actorUserId) {
+            $employee = Employee::whereKey($application->employee_id)->lockForUpdate()->firstOrFail();
+            $oldData = [
+                'start_date' => $application->start_date->toDateString(),
+                'end_date' => $application->end_date->toDateString(),
+                'total_days' => (float) $application->total_days,
+                'reason' => $application->reason,
+            ];
+            $start = Carbon::parse($data['start_date'])->toDateString();
+            $end = Carbon::parse($data['end_date'])->toDateString();
+            $overlap = LeaveApplication::where('employee_id', $employee->id)
+                ->whereKeyNot($application->id)
+                ->whereIn('status', ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved', 'cancellation_requested'])
+                ->whereDate('start_date', '<=', $end)
+                ->whereDate('end_date', '>=', $start)
+                ->exists();
+            if ($overlap) {
+                throw new Exception('These dates overlap another active leave request for this employee.');
+            }
+
+            $calculation = $this->calculationService->calculate(
+                employee: $employee,
+                leaveType: $application->leaveType,
+                startDate: $start,
+                endDate: $end,
+                isHalfDay: (bool) ($data['is_half_day'] ?? false),
+                halfDayType: !empty($data['is_half_day']) ? ($data['half_day_type'] ?? 'morning') : null,
+                isEmergency: (bool) ($data['is_emergency'] ?? $application->is_emergency)
+            );
+            if ($calculation['total_days'] <= 0) {
+                throw new Exception('The selected dates contain no working days.');
+            }
+
+            $oldYear = $application->start_date->year;
+            $newYear = Carbon::parse($start)->year;
+            $oldBalance = $this->ledgerService->getOrCreateBalance($employee, $application->leaveType, $oldYear);
+            $newBalance = $this->ledgerService->getOrCreateBalance($employee, $application->leaveType, $newYear);
+            $isApproved = $application->status === 'approved';
+            $oldAmount = (float) $application->total_days;
+            $newAmount = (float) $calculation['total_days'];
+            $balanceField = $isApproved ? 'used_days' : 'pending_days';
+
+            $oldBalance = LeaveBalance::whereKey($oldBalance->id)->lockForUpdate()->first();
+            $newBalance = $oldBalance->id === $newBalance->id
+                ? $oldBalance
+                : LeaveBalance::whereKey($newBalance->id)->lockForUpdate()->first();
+
+            $oldBalance->{$balanceField} = max(0, (float) $oldBalance->{$balanceField} - $oldAmount);
+            $oldBalance->save();
+            if ($newBalance->id !== $oldBalance->id) {
+                $newBalance->{$balanceField} = (float) $newBalance->{$balanceField} + $newAmount;
+                $newBalance->save();
+            } else {
+                $newBalance->{$balanceField} = (float) $newBalance->{$balanceField} + $newAmount;
+                if ($newAmount > $oldAmount && $application->leaveType->code !== 'unpaid' && $newBalance->available_days < 0) {
+                    throw new Exception('The employee does not have enough leave balance for the updated dates.');
+                }
+                $newBalance->save();
+            }
+
+            if ($newBalance->id !== $oldBalance->id && $application->leaveType->code !== 'unpaid' && $newBalance->available_days < 0) {
+                throw new Exception('The employee does not have enough leave balance for the updated dates.');
+            }
+
+            $application->start_date = $start;
+            $application->end_date = $end;
+            $application->total_days = $newAmount;
+            $application->is_half_day = (bool) ($data['is_half_day'] ?? false);
+            $application->half_day_type = $application->is_half_day ? ($data['half_day_type'] ?? 'morning') : null;
+            $application->is_emergency = (bool) ($data['is_emergency'] ?? $application->is_emergency);
+            $application->reason = $data['reason'] ?? null;
+            $application->save();
+
+            $application->applicationDays()->delete();
+            foreach ($calculation['days_breakdown'] as $day) {
+                LeaveApplicationDay::create([
+                    'leave_application_id' => $application->id,
+                    'date' => $day['date'],
+                    'day_type' => $day['day_type'],
+                    'is_working_day' => $day['is_working_day'],
+                    'weight' => $day['weight'],
+                ]);
+            }
+
+            if ($oldBalance->id === $newBalance->id && $oldAmount !== $newAmount) {
+                $newBalance->refresh();
+                LeaveTransaction::create([
+                    'employee_id' => $employee->id,
+                    'leave_type_id' => $application->leave_type_id,
+                    'leave_application_id' => $application->id,
+                    'type' => 'hr_adjustment',
+                    'amount' => $oldAmount - $newAmount,
+                    'running_balance' => $newBalance->available_days,
+                    'reason' => "HR/admin edited {$application->application_number}: leave days changed from {$oldAmount} to {$newAmount}.",
+                    'created_by' => $actorUserId,
+                ]);
+            } elseif ($oldBalance->id !== $newBalance->id) {
+                $oldBalance->refresh();
+                $newBalance->refresh();
+                foreach ([[$oldBalance, $oldAmount], [$newBalance, -$newAmount]] as [$balance, $amount]) {
+                    LeaveTransaction::create([
+                        'employee_id' => $employee->id,
+                        'leave_type_id' => $application->leave_type_id,
+                        'leave_application_id' => $application->id,
+                        'type' => 'hr_adjustment',
+                        'amount' => $amount,
+                        'running_balance' => $balance->available_days,
+                        'reason' => "HR/admin edited {$application->application_number} across leave years.",
+                        'created_by' => $actorUserId,
+                    ]);
+                }
+            }
+
+            AuditLog::log('hr_leave_edited', 'LeaveApplication', $application->id,
+                "HR/admin edited leave application {$application->application_number}.",
+                oldValues: $oldData,
+                newValues: ['start_date' => $start, 'end_date' => $end, 'total_days' => $newAmount, 'reason' => $application->reason]
+            );
+        });
+    }
+
+    /** Delete a request while releasing or refunding its balance impact. */
+    public function deleteByHr(LeaveApplication $application, int $actorUserId, string $reason): void
+    {
+        if (!in_array($application->status, ['pending_team_lead', 'pending_manager', 'pending_hr', 'approved'], true)) {
+            throw new Exception('Only pending or approved leave requests can be deleted.');
+        }
+
+        DB::transaction(function () use ($application, $actorUserId, $reason) {
+            $wasApproved = $application->status === 'approved';
+            if ($wasApproved) {
+                $this->ledgerService->refundCancelledDays($application, $actorUserId, "Deleted by HR/admin: {$reason}");
+            } else {
+                $this->ledgerService->releasePendingDays($application);
+            }
+            $snapshot = $application->toArray();
+            foreach ($application->attachments as $attachment) {
+                Storage::disk('local')->delete($attachment->file_path);
+            }
+            AuditLog::log('hr_leave_deleted', 'LeaveApplication', $application->id,
+                "HR/admin deleted leave application {$application->application_number}. Reason: {$reason}",
+                oldValues: $snapshot,
+                newValues: ['deleted_by' => $actorUserId, 'reason' => $reason]
+            );
+            $application->delete();
         });
     }
 
